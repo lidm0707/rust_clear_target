@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::io::{self, Stdout, Write};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
@@ -17,10 +18,13 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use crate::cleaner::targer_cleaner::TargetCleaner;
-use crate::config::Config;
-use crate::scanner::rust_project::RustProject;
-use crate::scanner::target_finder::TargetFinder;
+use clear_core::cleaner::targer_cleaner::TargetCleaner;
+use clear_core::config::Config;
+use clear_core::scanner::rust_project::RustProject;
+use clear_core::scanner::rust_project_scaner::RustProjectScanner;
+use clear_core::scanner::target_finder::TargetFinder;
+use clear_core::util::format_bytes;
+
 use crate::ui::UI;
 
 /// Terminal UI for the Rust target cleaner
@@ -33,6 +37,8 @@ pub struct CleanerTUI {
     terminal: Terminal<CrosstermBackend<Stdout>>,
     /// Current state of the application
     state: AppState,
+    /// Channel receiving scan results from the background scan thread
+    scan_rx: Option<Receiver<Result<Vec<RustProject>, String>>>,
 }
 
 /// Application state
@@ -52,11 +58,15 @@ pub struct AppState {
     total_freed_space: u64,
     /// Progress for cleanup operation
     cleanup_progress: f32,
+    /// Animation frame counter for the scanning screen
+    scan_frame: usize,
 }
 
 /// UI modes
 #[derive(Debug, PartialEq, Eq)]
 pub enum UIMode {
+    /// Waiting for the background scan to finish
+    Scanning,
     /// Normal browsing mode
     Browse,
     /// Selection confirmation mode
@@ -74,8 +84,8 @@ impl UI for CleanerTUI {
 }
 
 impl CleanerTUI {
-    /// Creates a new terminal UI instance
-    pub fn new(projects: Vec<RustProject>, config: Config) -> Result<Self, Box<dyn Error>> {
+    /// Creates a new terminal UI instance and starts scanning in the background
+    pub fn new(config: Config, scanner: RustProjectScanner) -> Result<Self, Box<dyn Error>> {
         // Clear terminal if configured
         if config.clear_terminal {
             print!("\x1B[2J\x1B[H");
@@ -89,43 +99,83 @@ impl CleanerTUI {
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
 
-        // Update target info with stale status
+        // Scan in a background thread so the UI stays responsive
+        let (scan_tx, scan_rx) = channel();
+        std::thread::spawn(move || {
+            let result = scanner.find_projects().map_err(|e| e.to_string());
+            let _ = scan_tx.send(result);
+        });
+
+        // Initialize application state
+        let state = AppState {
+            selected: 0,
+            list_state: ListState::default(),
+            selected_projects: Vec::new(),
+            mode: UIMode::Scanning,
+            status_message: "Scanning for Rust projects… press 'q' to quit".to_string(),
+            total_freed_space: 0,
+            cleanup_progress: 0.0,
+            scan_frame: 0,
+        };
+
+        Ok(Self {
+            projects: Vec::new(),
+            config,
+            terminal,
+            state,
+            scan_rx: Some(scan_rx),
+        })
+    }
+
+    /// Applies stale status to freshly scanned projects and enters browse mode
+    fn accept_projects(&mut self, projects: Vec<RustProject>) -> Result<(), Box<dyn Error>> {
         let mut updated_projects = Vec::new();
         for project in projects {
             if let Some(target_info) = &project.target_info {
                 let mut target_info_clone = target_info.clone();
-                TargetFinder::update_stale_status(&mut target_info_clone, config.stale_threshold)?;
-                let project_with_updated_target =
-                    project.clone().with_target_info(target_info_clone);
-                updated_projects.push(project_with_updated_target);
+                TargetFinder::update_stale_status(
+                    &mut target_info_clone,
+                    self.config.stale_threshold,
+                )?;
+                updated_projects.push(project.with_target_info(target_info_clone));
             } else {
-                updated_projects.push(project.clone());
+                updated_projects.push(project);
             }
         }
 
-        // Initialize application state
-        let selected_projects = vec![false; updated_projects.len()];
+        let count = updated_projects.len();
+        let selected_projects = vec![false; count];
         let mut list_state = ListState::default();
-        list_state.select(Some(0));
+        list_state.select(if count > 0 { Some(0) } else { None });
 
-        let state = AppState {
-            selected: 0,
-            list_state,
-            selected_projects,
-            mode: UIMode::Browse,
-            status_message:
-                "Use arrow keys to navigate, Space to select, Enter to confirm, 'q' to quit"
-                    .to_string(),
-            total_freed_space: 0,
-            cleanup_progress: 0.0,
-        };
+        self.projects = updated_projects;
+        self.state.selected = 0;
+        self.state.list_state = list_state;
+        self.state.selected_projects = selected_projects;
+        self.state.mode = UIMode::Browse;
+        self.state.status_message = format!(
+            "Found {} projects. Use arrow keys to navigate, Space to select, Enter to confirm, 'q' to quit",
+            count
+        );
+        self.scan_rx = None;
+        Ok(())
+    }
 
-        Ok(Self {
-            projects: updated_projects,
-            config,
-            terminal,
-            state,
-        })
+    /// Polls the scan channel and advances the animation frame
+    fn poll_scan(&mut self) -> Result<(), Box<dyn Error>> {
+        self.state.scan_frame = self.state.scan_frame.wrapping_add(1);
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok(Ok(projects)) => self.accept_projects(projects)?,
+                Ok(Err(e)) => {
+                    self.scan_rx = None;
+                    self.state.mode = UIMode::Browse;
+                    self.state.status_message = format!("Scan failed: {}", e);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Runs the terminal UI
@@ -151,9 +201,30 @@ impl CleanerTUI {
                 })?;
             }
 
+            // While scanning: animate and poll the scan channel instead of blocking on input
+            if self.state.mode == UIMode::Scanning {
+                if event::poll(Duration::from_millis(120))? {
+                    if let Event::Key(KeyEvent {
+                        code: KeyCode::Char('q'),
+                        ..
+                    }) = event::read()?
+                    {
+                        self.state.mode = UIMode::Complete;
+                        break;
+                    }
+                }
+                self.poll_scan()?;
+                if self.state.mode == UIMode::Scanning {
+                    continue;
+                }
+                // Scan finished on this iteration — redraw immediately
+                continue;
+            }
+
             // Handle events
             if let Event::Key(key) = event::read()? {
                 match self.state.mode {
+                    UIMode::Scanning => {}
                     UIMode::Browse => self.handle_browse_mode(key)?,
                     UIMode::Confirm => self.handle_confirm_mode(key)?,
                     UIMode::Cleaning => self.handle_cleaning_mode(key)?,
@@ -420,6 +491,7 @@ impl CleanerTUI {
 
         // Draw main content
         match state.mode {
+            UIMode::Scanning => Self::draw_scanning_static(f, chunks[0], state),
             UIMode::Browse | UIMode::Confirm => {
                 Self::draw_project_list_static(f, chunks[0], state, projects)
             }
@@ -438,6 +510,43 @@ impl CleanerTUI {
             config,
             total_freed_space,
             status_message,
+        );
+    }
+
+    /// Draws the scanning screen with an animated crab spinner
+    fn draw_scanning_static(f: &mut Frame, area: Rect, state: &AppState) {
+        const FRAMES: &[&str] = &[
+            "   ╲╱   🦀  ▽     / ╲  ",
+            "   ╲╱   🦀  ~     / ╲  ",
+            "   ╲╱   🦀       / ╲  ",
+            "   ╲╱   🦀      / ╲  ",
+            "   ╲╱   🦀     / ╲  ",
+            "   ╲╱   🦀    / ╲  ",
+            "   ╲╱   🦀   / ╲  ",
+        ];
+        let frame = FRAMES[state.scan_frame % FRAMES.len()];
+        let lines = vec![
+            Line::from(Span::styled(
+                frame,
+                Style::default()
+                    .fg(Color::Green)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::raw("")),
+            Line::from(Span::styled(
+                "Scanning for Rust projects…",
+                Style::default().fg(Color::Gray),
+            )),
+            Line::from(Span::styled(
+                "(press 'q' to quit)",
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+        f.render_widget(
+            Paragraph::new(lines)
+                .block(Block::default().borders(Borders::ALL).title(" Scanning "))
+                .wrap(Wrap { trim: true }),
+            area,
         );
     }
 
@@ -693,26 +802,5 @@ impl CleanerTUI {
         )?;
         self.terminal.show_cursor()?;
         Ok(())
-    }
-}
-
-/// Formats bytes into a human-readable string
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    const THRESHOLD: f64 = 1024.0;
-
-    if bytes == 0 {
-        return "0 B".to_string();
-    }
-
-    let bytes_f = bytes as f64;
-    let unit_index = (bytes_f.log10() / THRESHOLD.log10()).floor() as usize;
-    let unit_index = unit_index.min(UNITS.len() - 1);
-    let scaled = bytes_f / THRESHOLD.powi(unit_index as i32);
-
-    if unit_index == 0 {
-        format!("{} {}", bytes, UNITS[unit_index])
-    } else {
-        format!("{:.2} {}", scaled, UNITS[unit_index])
     }
 }

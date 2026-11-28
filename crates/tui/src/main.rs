@@ -1,12 +1,10 @@
 use std::error::Error;
 
 mod app;
-mod cleaner;
-mod config;
-mod scanner;
 mod ui;
+
 use app::App;
-use config::Config;
+use clear_core::config::Config;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // toml config not working

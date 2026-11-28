@@ -1,0 +1,11 @@
+[package]
+name = "clear_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+dirs = "6.0.0"
+ignore = "0.4"
+serde = { version = "1.0.217", features = ["derive"] }
+toml = "0.8.19"
+walkdir = "2.5.0"

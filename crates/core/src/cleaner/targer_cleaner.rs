@@ -3,10 +3,37 @@ use std::fs;
 use std::path::Path;
 
 use crate::scanner::rust_project::RustProject;
+use crate::util::format_bytes;
+
 /// Utility for cleaning up target directories
 pub struct TargetCleaner;
 
 impl TargetCleaner {
+    /// Cleans a single project's target directory, returning bytes freed.
+    /// Error is a `String` so the result can cross thread boundaries.
+    pub fn clean_single(project: &RustProject, dry_run: bool) -> Result<u64, String> {
+        let Some(target_info) = project.target_info.as_ref() else {
+            return Ok(0);
+        };
+
+        if dry_run {
+            println!(
+                "Would delete: {} ({})",
+                target_info.path.display(),
+                format_bytes(target_info.size_bytes)
+            );
+            return Ok(target_info.size_bytes);
+        }
+
+        Self::delete_target_directory(&target_info.path).map_err(|e| e.to_string())?;
+        println!(
+            "Deleted: {} ({})",
+            target_info.path.display(),
+            format_bytes(target_info.size_bytes)
+        );
+        Ok(target_info.size_bytes)
+    }
+
     /// Clean up target directories for the selected projects
     pub fn clean_selected_projects(
         projects: &[RustProject],
@@ -80,25 +107,4 @@ pub struct CleanupResult {
     pub total_freed: u64,
     /// List of errors that occurred
     pub errors: Vec<String>,
-}
-
-/// Format bytes into a human-readable string
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: &[&str] = &["B", "KB", "MB", "GB", "TB"];
-    const THRESHOLD: f64 = 1024.0;
-
-    if bytes == 0 {
-        return "0 B".to_string();
-    }
-
-    let bytes_f = bytes as f64;
-    let unit_index = (bytes_f.log10() / THRESHOLD.log10()).floor() as usize;
-    let unit_index = unit_index.min(UNITS.len() - 1);
-    let scaled = bytes_f / THRESHOLD.powi(unit_index as i32);
-
-    if unit_index == 0 {
-        format!("{} {}", bytes, UNITS[unit_index])
-    } else {
-        format!("{:.2} {}", scaled, UNITS[unit_index])
-    }
 }
