@@ -10,7 +10,7 @@ AppVersion={#AppVersion}
 AppPublisher=moo
 DefaultDirName={autopf}\RustTargetCleaner
 DefaultGroupName=Rust Target Cleaner
-OutputDir=dist
+OutputDir=..\dist
 OutputBaseFilename=rust-target-cleaner-{#AppVersion}-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
@@ -19,8 +19,8 @@ PrivilegesRequired=lowest
 Uninstallable=yes
 
 [Files]
-Source: "target\release\clear_tui.exe"; DestDir: "{app}"
-Source: "target\release\clear_gui.exe"; DestDir: "{app}"
+Source: "..\target\release\clear_tui.exe"; DestDir: "{app}"
+Source: "..\target\release\clear_gui.exe"; DestDir: "{app}"
 
 [Icons]
 Name: "{group}\Rust Target Cleaner (GUI)"; Filename: "{app}\clear_gui.exe"
