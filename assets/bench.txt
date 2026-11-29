@@ -1,0 +1,7 @@
+scanning /Users/macmoo/moo_product …
+warmup pass (page cache)…
+walkdir  (sequential)      :   217.21ms | Cargo.toml: 71 | target dirs: 5
+ignore   (parallel, no gitignore):     5.87ms | Cargo.toml: 58 | target dirs: 1
+ignore   (parallel, gitignore)   :     3.03ms | Cargo.toml: 58 | target dirs: 1
+speedup vs parallel(no gitignore): 37.0x
+speedup vs parallel(gitignore)   : 71.7x
